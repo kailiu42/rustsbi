@@ -177,6 +177,7 @@ impl SbiConsoleDevice for SbiConsole {
 /// Prints formatted arguments to the console device, if one is present.
 ///
 /// Used by the `print!` and `println!` macros.
+/// Converts bare `\n` bytes into `\r\n` for serial terminals while preserving existing `\r\n`.
 /// Retries until all bytes have been written,
 /// spinning whenever a write returns zero.
 /// Does nothing if no console device has been initialized.
@@ -184,12 +185,13 @@ impl SbiConsoleDevice for SbiConsole {
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write as _;
 
-    struct ConsoleWriter;
+    struct ConsoleWriter {
+        prev_was_cr: bool,
+    }
 
-    impl fmt::Write for ConsoleWriter {
+    impl ConsoleWriter {
         #[inline]
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            let bytes = s.as_bytes();
+        fn write_all(&mut self, bytes: &[u8]) -> fmt::Result {
             let mut written = 0;
             while written < bytes.len() {
                 let n = console::get()
@@ -209,10 +211,32 @@ pub fn _print(args: fmt::Arguments) {
         }
     }
 
+    impl fmt::Write for ConsoleWriter {
+        #[inline]
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let bytes = s.as_bytes();
+            let mut start = 0;
+            for (idx, &byte) in bytes.iter().enumerate() {
+                if byte == b'\n' && !self.prev_was_cr {
+                    if idx > start {
+                        self.write_all(&bytes[start..idx])?;
+                    }
+                    self.write_all(b"\r\n")?;
+                    start = idx + 1;
+                }
+                self.prev_was_cr = byte == b'\r';
+            }
+            if start < bytes.len() {
+                self.write_all(&bytes[start..])?;
+            }
+            Ok(())
+        }
+    }
+
     if console::get().is_none() {
         return;
     }
-    let _ = ConsoleWriter.write_fmt(args);
+    let _ = ConsoleWriter { prev_was_cr: false }.write_fmt(args);
 }
 
 #[macro_export]
