@@ -612,3 +612,50 @@ fn pattern_files_must_yield_at_least_one_pattern() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn milkv_pioneer_config_parses_with_expected_layout() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let pioneer_config = root.join("firmware/prototyper/config/milkv-pioneer.toml");
+    let args = BuildArgs {
+        config_file: Some(pioneer_config),
+        ..base_build_args()
+    };
+    let spec = resolve_in(&args, &root, &root).unwrap();
+    assert_eq!(spec.firmware_config.layout.link_start_address, 0x0);
+    assert_eq!(spec.firmware_config.layout.payload_address, 0x0200_0000);
+    assert_eq!(spec.firmware_config.layout.hart_capacity, 64);
+    assert_eq!(spec.firmware_config.layout.stack_size_per_hart, 32 * 1024);
+    assert_eq!(spec.firmware_config.layout.heap_size_bytes, 0x10_0000);
+    assert_eq!(spec.firmware_config.layout.fdt_handoff, None);
+}
+
+#[test]
+fn real_linker_template_renders_entry_and_trap_before_text() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let pioneer_config = root.join("firmware/prototyper/config/milkv-pioneer.toml");
+    let args = BuildArgs {
+        config_file: Some(pioneer_config),
+        ..base_build_args()
+    };
+    let spec = resolve_in(&args, &root, &root).unwrap();
+    let template =
+        fs::read_to_string(root.join("firmware/prototyper/rustsbi-prototyper.ld.in")).unwrap();
+    let rendered = render_linker_script(&template, &spec.firmware_config.layout).unwrap();
+
+    assert!(rendered.contains(". = 0x0;"));
+    let entry_pos = rendered
+        .find("*(.text.entry)")
+        .expect("missing *(.text.entry)");
+    let trap_pos = rendered
+        .find("*(.text.trap)")
+        .expect("missing *(.text.trap)");
+    let trap_end_pos = rendered
+        .find("__text_trap_end = .;")
+        .expect("missing __text_trap_end marker");
+    let text_pos = rendered
+        .find("*(.text .text.*)")
+        .expect("missing *(.text .text.*)");
+    assert!(entry_pos < trap_pos && trap_pos < trap_end_pos && trap_end_pos < text_pos);
+    assert!(rendered.contains("ASSERT((__text_trap_end - sbi_start) <= 0x1000"));
+}
