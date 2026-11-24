@@ -87,6 +87,18 @@ fn secondary_hart(boot: Option<&BootInfo>) -> Result<()> {
 }
 
 fn enable_supervisor_services(hart: HartId) -> Result<()> {
+    if platform::needs_trap_tlb_flush() {
+        // SAFETY: This hart is in M-mode with local interrupts disabled,
+        // Runtime's trap vector installed, and no active lower-mode context.
+        let installed = unsafe { boot::enable_trap_tlb_flush() };
+        if !installed {
+            error!(
+                "Failed to install T-Head C9xx TLB-flush trap wrapper on hart {}",
+                hart.as_usize()
+            );
+            return Err(Error::NotSupported);
+        }
+    }
     sbi::features::configure_hart_environment(hart)?;
     // The supervisor owns its timer, so discard any firmware deadline before
     // entry; otherwise a stale comparator could inject an early interrupt.
