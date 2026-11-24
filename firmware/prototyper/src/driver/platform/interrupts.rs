@@ -2,9 +2,10 @@
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use runtime::{
-    Error, Result,
+    Error, PlatformView, Result,
     ipi::{self, Ipi, IpiDevice, Software},
-    memory::MemoryRegistry,
+    memory::{MemoryRegistry, PhysAddrRange, pmp::PmpNapotRegion},
+    soc::sophgo::sg2042::SophgoSg2042Soc,
     timer::{self, TimerDevice},
 };
 
@@ -12,7 +13,7 @@ use super::qemu_aplic;
 use crate::{
     driver::device::{
         imsic::ImsicIpi,
-        interrupts::{IpiSelection, IrqchipSelection, TimerSelection},
+        interrupts::{self, IpiSelection, IrqchipSelection, TimerSelection},
         mswi::Mswi,
         mtimer::{self, Mtimer, MultiMtimer},
         plicsw::PlicSw,
@@ -27,6 +28,37 @@ pub(super) enum TimerDesc {
     Plmt(plmt::Desc),
     Mtimer(mtimer::Desc),
     Aclint(Vec<mtimer::Desc>),
+}
+
+/// Pins SG2042 ACLINT MSWI and MTIMER windows into M-mode-only PMP regions.
+pub(super) fn collect_sg2042_pmp_deny_regions(
+    platform: &PlatformView<'_>,
+    selected: &interrupts::Selection,
+) -> Result<Vec<PmpNapotRegion>> {
+    let Some(soc) = platform.soc::<SophgoSg2042Soc>()? else {
+        return Ok(Vec::new());
+    };
+
+    let mswi_window = selected
+        .ipi
+        .aclint
+        .as_ref()
+        .map(|mswi| PhysAddrRange::new(mswi.registers.start(), mswi.registers.end()))
+        .transpose()?;
+    let mut mtimer_windows = Vec::with_capacity(selected.timer.aclint.len());
+    for desc in &selected.timer.aclint {
+        mtimer_windows.push(PhysAddrRange::new(
+            desc.compare.start(),
+            desc.compare.end(),
+        )?);
+        if let Some(time) = desc.time {
+            mtimer_windows.push(PhysAddrRange::new(time.start(), time.end())?);
+        }
+    }
+
+    Ok(soc
+        .aclint_pmp_deny_regions(mswi_window, &mtimer_windows)?
+        .to_vec())
 }
 
 /// Selects a timer and retains only the usable software-IPI candidates.

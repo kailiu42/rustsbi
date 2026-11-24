@@ -15,8 +15,9 @@
 
 use fdt::node::FdtNode;
 
-use crate::Result;
+use crate::memory::{PhysAddrRange, pmp::PmpNapotRegion};
 use crate::soc::Soc;
+use crate::{Error, Result};
 
 /// A Sophgo SG2042 SoC capability recognized from the device-tree root.
 ///
@@ -24,6 +25,63 @@ use crate::soc::Soc;
 #[derive(Clone, Copy)]
 pub struct SophgoSg2042Soc {
     _private: (),
+}
+
+impl SophgoSg2042Soc {
+    /// Physical base address of the SG2042 ACLINT MSWI register block (`16 KiB`).
+    ///
+    /// Defined by Linux [SG2042 CPU Devicetree](https://github.com/torvalds/linux/blob/a3a8c25c59f8024eb70a460767ff0d7bcb213338/arch/riscv/boot/dts/sophgo/sg2042-cpus.dtsi#L2268-L2270)
+    /// (`clint_mswi: interrupt-controller@7094000000`).
+    pub const MSWI_REGION_BASE: u64 = 0x70_9400_0000;
+    /// Byte length of the SG2042 ACLINT MSWI register block.
+    ///
+    /// Matches the `0x4000` span on Linux `sg2042-cpus.dtsi`'s `clint_mswi` node.
+    pub const MSWI_REGION_SIZE: u64 = 0x4000;
+    /// Physical base address covering all 16 SG2042 cluster MTIMER windows (`1 MiB`).
+    ///
+    /// Pinned per Linux [SG2042 CPU Devicetree](https://github.com/torvalds/linux/blob/a3a8c25c59f8024eb70a460767ff0d7bcb213338/arch/riscv/boot/dts/sophgo/sg2042-cpus.dtsi)
+    /// and [OpenSBI `sg2042.c`](https://github.com/riscv-software-src/opensbi/blob/35511bc6ee1c9c17b6a89b44c52e2044bb51b979/platform/generic/sophgo/sg2042.c#L20-L46).
+    pub const MTIMER_REGION_BASE: u64 = 0x70_ac00_0000;
+    /// Byte length of the coalesced SG2042 ACLINT MTIMER region.
+    ///
+    /// Covers all 16 `0x10000`-byte cluster windows (`16 * 0x10000 = 0x100000`)
+    /// as registered in [OpenSBI `sg2042.c`](https://github.com/riscv-software-src/opensbi/blob/35511bc6ee1c9c17b6a89b44c52e2044bb51b979/platform/generic/sophgo/sg2042.c#L20-L46).
+    pub const MTIMER_REGION_SIZE: u64 = 0x10_0000;
+
+    /// Returns the M-mode-only NAPOT deny regions isolating SG2042 ACLINT MMIO.
+    ///
+    /// Always pins the SoC MSWI (`0x70_9400_0000`, `16 KiB`) and MTIMER
+    /// (`0x70_ac00_0000`, `1 MiB`) windows even when devicetree nodes are
+    /// disabled or omitted, and rejects enabled devicetree windows that fall
+    /// outside those hardware bounds.
+    pub fn aclint_pmp_deny_regions(
+        &self,
+        mswi_window: Option<PhysAddrRange>,
+        mtimer_windows: &[PhysAddrRange],
+    ) -> Result<[PmpNapotRegion; 2]> {
+        let mswi = match mswi_window {
+            Some(window) => PmpNapotRegion::coalesce_containing(
+                Self::MSWI_REGION_BASE,
+                Self::MSWI_REGION_SIZE,
+                &[window],
+            ),
+            None => PmpNapotRegion::new(Self::MSWI_REGION_BASE, Self::MSWI_REGION_SIZE),
+        }
+        .ok_or(Error::InvalidArgs)?;
+
+        let mtimer = if mtimer_windows.is_empty() {
+            PmpNapotRegion::new(Self::MTIMER_REGION_BASE, Self::MTIMER_REGION_SIZE)
+        } else {
+            PmpNapotRegion::coalesce_containing(
+                Self::MTIMER_REGION_BASE,
+                Self::MTIMER_REGION_SIZE,
+                mtimer_windows,
+            )
+        }
+        .ok_or(Error::InvalidArgs)?;
+
+        Ok([mswi, mtimer])
+    }
 }
 
 impl Soc for SophgoSg2042Soc {
@@ -125,5 +183,49 @@ mod tests {
                 expected && cfg!(target_arch = "riscv64")
             );
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn aclint_pmp_deny_regions_pin_and_validate_windows() {
+        use crate::memory::PhysAddr;
+
+        let soc = SophgoSg2042Soc { _private: () };
+        let expected_mswi = PmpNapotRegion::new(SophgoSg2042Soc::MSWI_REGION_BASE, 0x4000).unwrap();
+        let expected_mtimer =
+            PmpNapotRegion::new(SophgoSg2042Soc::MTIMER_REGION_BASE, 0x10_0000).unwrap();
+
+        let valid_mswi =
+            PhysAddrRange::from_start_len(PhysAddr::new(0x70_9400_0000), 0x4000).unwrap();
+        let valid_mtimer0 =
+            PhysAddrRange::from_start_len(PhysAddr::new(0x70_ac00_4000), 0xc000).unwrap();
+        let valid_mtimer15 =
+            PhysAddrRange::from_start_len(PhysAddr::new(0x70_ac0f_4000), 0xc000).unwrap();
+
+        assert_eq!(
+            soc.aclint_pmp_deny_regions(Some(valid_mswi), &[valid_mtimer0, valid_mtimer15]),
+            Ok([expected_mswi, expected_mtimer])
+        );
+        assert_eq!(
+            soc.aclint_pmp_deny_regions(None, &[valid_mtimer0, valid_mtimer15]),
+            Ok([expected_mswi, expected_mtimer])
+        );
+        assert_eq!(
+            soc.aclint_pmp_deny_regions(None, &[]),
+            Ok([expected_mswi, expected_mtimer])
+        );
+
+        let outside_mswi =
+            PhysAddrRange::from_start_len(PhysAddr::new(0x70_9400_4000), 0x4000).unwrap();
+        let outside_mtimer =
+            PhysAddrRange::from_start_len(PhysAddr::new(0x70_ac10_0000), 0x4000).unwrap();
+        assert_eq!(
+            soc.aclint_pmp_deny_regions(Some(outside_mswi), &[valid_mtimer0]),
+            Err(Error::InvalidArgs)
+        );
+        assert_eq!(
+            soc.aclint_pmp_deny_regions(Some(valid_mswi), &[outside_mtimer]),
+            Err(Error::InvalidArgs)
+        );
     }
 }

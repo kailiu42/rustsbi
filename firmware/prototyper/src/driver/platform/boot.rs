@@ -30,29 +30,39 @@ static READY: AtomicBool = AtomicBool::new(false);
 
 /// Runs the common startup sequence with the selected board's operations.
 pub(super) fn init(platform_description: PlatformDescription, board: &dyn Board) -> Result<usize> {
-    let (model, timebase_frequency_hz, console_description, reset_description, mut pmu, interrupts) =
-        platform_description.inspect(|platform| {
-            let timebase_frequency_hz = harts::describe(&platform)?;
-            let model = platform
-                .root()
-                .property("model")
-                .and_then(|property| property.as_str())
-                .unwrap_or("<unspecified>")
-                .to_string();
-            let console = console_driver::select(&platform)?;
-            let reset = reset_driver::describe(&platform, timebase_frequency_hz)?;
-            super::configure_trap_workarounds(&platform)?;
-            let pmu = describe_pmu(&platform)?;
-            let interrupts = interrupt_drivers::describe(&platform)?;
-            Ok((
-                model,
-                timebase_frequency_hz,
-                console,
-                reset,
-                pmu,
-                interrupts,
-            ))
-        })?;
+    let (
+        model,
+        timebase_frequency_hz,
+        console_description,
+        reset_description,
+        mut pmu,
+        interrupts,
+        mmio_deny_regions,
+    ) = platform_description.inspect(|platform| {
+        let timebase_frequency_hz = harts::describe(&platform)?;
+        let model = platform
+            .root()
+            .property("model")
+            .and_then(|property| property.as_str())
+            .unwrap_or("<unspecified>")
+            .to_string();
+        let console = console_driver::select(&platform)?;
+        let reset = reset_driver::describe(&platform, timebase_frequency_hz)?;
+        super::configure_trap_workarounds(&platform)?;
+        let pmu = describe_pmu(&platform)?;
+        let interrupts = interrupt_drivers::describe(&platform)?;
+        let mmio_deny_regions =
+            interrupts::collect_sg2042_pmp_deny_regions(&platform, &interrupts)?;
+        Ok((
+            model,
+            timebase_frequency_hz,
+            console,
+            reset,
+            pmu,
+            interrupts,
+            mmio_deny_regions,
+        ))
+    })?;
 
     let (supervisor_memory, mut memory) = platform_description.memory_resources()?;
     let firmware_image_range = memory.firmware_image_range();
@@ -92,7 +102,12 @@ pub(super) fn init(platform_description: PlatformDescription, board: &dyn Board)
         .prepare_next_stage(firmware_reservation, &hidden_node_paths)?
         .as_usize();
 
-    firmware::init_pmp(firmware_ram_range, noncacheable_alias_offset, irq_mmio, &[])?;
+    firmware::init_pmp(
+        firmware_ram_range,
+        noncacheable_alias_offset,
+        irq_mmio,
+        &mmio_deny_regions,
+    )?;
     sbi::init(
         supervisor_memory,
         vendor,
