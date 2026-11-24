@@ -1,4 +1,10 @@
 //! Machine trap entry and return with integer-register preservation.
+//!
+//! # References
+//!
+//! - Errata workaround: [OpenSBI T-Head C9xx TLB flush trap handler](https://github.com/riscv-software-src/opensbi/blob/35511bc6ee1c9c17b6a89b44c52e2044bb51b979/platform/generic/thead/thead_c9xx_tlb_trap_handler.S)
+//!   and [TLB flush errata setup](https://github.com/riscv-software-src/opensbi/blob/35511bc6ee1c9c17b6a89b44c52e2044bb51b979/platform/generic/thead/thead_c9xx_errata_tlb_flush.c) —
+//!   executing `sfence.vma zero, t0` before entering the trap vector.
 #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 use csr::machine;
 
@@ -51,6 +57,10 @@ macro_rules! trap_vector {
         /// In a payload of any privilege, `mscratch` must hold this hart's clean Runtime stack top.
         /// Every optional CSR used by this entry must exist on the hart.
         #[cfg_attr(any(target_arch = "riscv32", target_arch = "riscv64"), unsafe(naked))]
+        #[cfg_attr(
+            any(target_arch = "riscv32", target_arch = "riscv64"),
+            unsafe(link_section = ".text.trap")
+        )]
         pub(crate) unsafe extern "C" fn $name() {
             #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
             core::arch::naked_asm!(
@@ -239,3 +249,40 @@ trap_vector!(trap_entry_high, 1, 0);
 trap_vector!(trap_entry_hypervisor, 1, 1);
 #[cfg(target_pointer_width = "64")]
 trap_vector!(trap_entry_hypervisor, 0, 1);
+
+macro_rules! trap_tlb_flush_entry {
+    ($name:ident => $target:ident) => {
+        /// Flushes stale ASID-tagged TLB entries before entering Runtime's trap vector.
+        ///
+        /// # Safety
+        ///
+        /// Same entry contract as [`trap_entry`]; intended only as a Direct `mtvec`
+        /// handler on cores affected by the T-Head C9xx TLB flush erratum.
+        #[cfg_attr(any(target_arch = "riscv32", target_arch = "riscv64"), unsafe(naked))]
+        #[cfg_attr(
+            any(target_arch = "riscv32", target_arch = "riscv64"),
+            unsafe(link_section = ".text.trap")
+        )]
+        pub(crate) unsafe extern "C" fn $name() {
+            #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+            core::arch::naked_asm!(
+                ".balign 4",
+                "sfence.vma zero, t0",
+                // Use a direct `j` instead of `tail` so `t1` is never clobbered before
+                // the trap vector saves the interrupted register file.
+                "j {entry}",
+                entry = sym $target,
+            );
+            #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+            {
+                let _ = $target;
+                panic!("trap entry requires RISC-V");
+            }
+        }
+    };
+}
+
+trap_tlb_flush_entry!(trap_entry_tlb_flush => trap_entry);
+#[cfg(target_pointer_width = "32")]
+trap_tlb_flush_entry!(trap_entry_high_tlb_flush => trap_entry_high);
+trap_tlb_flush_entry!(trap_entry_hypervisor_tlb_flush => trap_entry_hypervisor);
