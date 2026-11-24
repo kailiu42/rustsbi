@@ -45,6 +45,47 @@ macro_rules! instruction {
 
 pub(crate) use instruction;
 
+macro_rules! guarded_fence {
+    ($instruction:literal) => {{
+        let fence_fn = || -> $crate::Result<()> {
+            #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+            {
+                let cause: usize;
+                // SAFETY: Callers verify Runtime traps are ready in M-mode with
+                // `mscratch` and `MPRV` clear; the fence accesses no Rust operands
+                // and any illegal-instruction trap resumes at label `3`.
+                unsafe {
+                    core::arch::asm!(
+                        "li t2, 0",
+                        ".option push",
+                        ".option norvc",
+                        "2:",
+                        $instruction,
+                        "3:",
+                        ".option pop",
+                        $crate::recovery::fault_site!(),
+                        causes = const 1 << 2,
+                        out("t2") cause,
+                        out("t3") _,
+                    );
+                }
+                if cause == 0 {
+                    Ok(())
+                } else {
+                    Err($crate::Error::IllegalInstruction)
+                }
+            }
+            #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+            {
+                $crate::recovery::unavailable()
+            }
+        };
+        fence_fn()
+    }};
+}
+
+pub(crate) use guarded_fence;
+
 macro_rules! csrr {
     ($register:ty) => {
         $crate::recovery::instruction!("csrr {value}, {csr}", <$register>::NUMBER, 0)

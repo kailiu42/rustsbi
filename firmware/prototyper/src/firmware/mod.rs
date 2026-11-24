@@ -14,15 +14,20 @@ cfg_if::cfg_if! {
     }
 }
 
-use core::{arch::asm, fmt};
+use core::{
+    arch::asm,
+    fmt,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use runtime::{
     DeviceTreeHandoff, Error, PlatformDescription, Result,
     boot::NextStage,
+    instruction,
     memory::{PhysAddr, PhysAddrRange, RegRange, locate_firmware_image, pmp},
 };
 use spin::Once;
 
-use csr::machine::{PmpAddress, PmpConfiguration, PmpEntry, PmpPermission, PmpRange};
+use csr::machine::{Isa, PmpAddress, PmpConfiguration, PmpEntry, PmpPermission, PmpRange};
 
 use crate::cfg;
 
@@ -51,11 +56,13 @@ enum PmpConfig {
 }
 
 static PMP: Once<PmpConfig> = Once::new();
+static PMP_NAPOT_ALL_ONES: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn init_pmp(
     firmware_ram: PhysAddrRange,
     noncacheable_alias_offset: Option<u64>,
     irq_mmio: Option<IrqMmio>,
+    mmio_deny_regions: &[pmp::PmpNapotRegion],
 ) -> Result<()> {
     let bounds = firmware_section_bounds(&firmware_ram)?;
     let config = match irq_mmio {
@@ -73,6 +80,7 @@ pub(crate) fn init_pmp(
                 bounds.rodata_end,
                 bounds.end,
                 noncacheable_alias_offset,
+                mmio_deny_regions,
             )?;
             PmpConfig::Standard(plan)
         }
@@ -316,6 +324,31 @@ unsafe fn set_pmp_config(index: usize, range: PmpRange, permission: PmpPermissio
     }
 }
 
+/// Writes a PMP entry address and configuration for entry `index < 8`.
+///
+/// # Safety
+///
+/// The caller must satisfy [`PmpAddress::write`] and [`PmpConfiguration::set`]
+/// safety requirements for `index`.
+unsafe fn write_pmp_entry(
+    index: usize,
+    range: PmpRange,
+    permission: PmpPermission,
+    address: usize,
+) {
+    // SAFETY: Each match arm writes the architectural PMP address CSR for `index`
+    // before enabling its matching mode in `pmpcfg`.
+    unsafe {
+        seq_macro::seq!(N in 0..8 {
+            match index {
+                #( N => PmpAddress::<N>::write(address), )*
+                _ => unreachable!("standard PMP plan uses only the first eight PMP entries"),
+            }
+        });
+        set_pmp_config(index, range, permission, false);
+    }
+}
+
 fn read_pmp_address(index: usize) -> usize {
     seq_macro::seq!(N in 0..8 {
         match index {
@@ -325,20 +358,38 @@ fn read_pmp_address(index: usize) -> usize {
     })
 }
 
+fn sync_pmp_translations() {
+    // RISC-V Privileged §3.7.2 & §18.5.3 require synchronizing S-mode (and
+    // G-stage when H is implemented) translation caches after PMP updates.
+    // Recover IllegalInstruction so Bare-only S-mode harts do not halt.
+    let isa = Isa::read();
+    if isa.has_extension('S') {
+        match instruction::try_sfence_vma_all() {
+            Ok(()) | Err(Error::IllegalInstruction) => {}
+            Err(error) => {
+                unreachable!("BUG: PMP translation fence requires Runtime traps: {error}")
+            }
+        }
+    }
+    if isa.has_extension('H') {
+        match instruction::try_hfence_gvma_all() {
+            Ok(()) | Err(Error::IllegalInstruction) => {}
+            Err(error) => {
+                unreachable!("BUG: PMP guest fence requires Runtime traps: {error}")
+            }
+        }
+    }
+}
+
 /// Installs PMP entries isolating firmware memory from S-mode.
 pub fn set_pmp() {
     let pmp = PMP
         .get()
         .expect("BUG: PMP layout used before initialization");
-    // FIXME: These PMP updates do not synchronize address-translation caches
-    // as required when page-based virtual memory is implemented.
-    // See RISC-V Privileged Architecture, Section 3.7.2:
-    // <https://docs.riscv.org/reference/isa/v20240411/_attachments/riscv-privileged.pdf>.
     // SAFETY:
     // 1. Startup owns this hart's PMP state in M-mode before lower-mode entry.
     // 2. The platform implements the PMP entries and encodings used below.
-    // 3. Platform initialization selected a RAM bank containing the firmware.
-    //    Section addresses come from the linker and are checked for alignment.
+    // 3. Platform initialization validated the firmware bounds and PMP plan.
     unsafe {
         match pmp {
             PmpConfig::ImsicQemu {
@@ -390,22 +441,25 @@ pub fn set_pmp() {
                 // [firmware_rodata_start..firmware_rodata_end] NONE
                 // [firmware_rodata_end..firmware_end] RW
                 // [alias_start..alias_end] NONE (when noncacheable_alias_offset is Some)
-                // [0..INF] catch-all RWX (priority goes to earlier entries)
-                for (index, entry) in plan.entries().iter().enumerate() {
-                    set_pmp_config(index, entry.range, entry.permission, false);
-                    seq_macro::seq!(N in 0..8 {
-                        match index {
-                            #( N => PmpAddress::<N>::write(entry.address), )*
-                            _ => unreachable!("standard PMP plan uses only the first eight PMP entries"),
-                        }
-                    });
+                // [mmio_deny] NAPOT NONE (for each region in mmio_deny_regions)
+                // [0..INF] NAPOT RWX catch-all (priority goes to earlier entries)
+                let entries = plan.entries();
+                for (index, entry) in entries.iter().enumerate() {
+                    write_pmp_entry(index, entry.range, entry.permission, entry.address);
                 }
+                PMP_NAPOT_ALL_ONES.store(read_pmp_address(entries.len() - 1), Ordering::Relaxed);
                 if let Some((index, expected)) = plan.alias_end_check() {
                     assert_eq!(read_pmp_address(index), expected);
+                }
+                // Clear any trailing entries up to the minimum 8-entry architectural set
+                // so stale bootloader PMP rules cannot linger after compacting empty spans.
+                for index in entries.len()..8 {
+                    write_pmp_entry(index, PmpRange::Off, PmpPermission::None, 0);
                 }
             }
         }
     }
+    sync_pmp_translations();
 }
 
 /// A PMP permission formatter for logs.
@@ -461,9 +515,7 @@ pub fn log_pmp_cfg() {
         PmpEntry::from_bits((PmpConfiguration::<0>::read() >> (index * 8)) as u8)
     };
 
-    let get_pmp_range = |index: usize| -> RangeWrapper { RangeWrapper(pmp_config(index).range) };
-    let get_pmp_permission =
-        |index: usize| -> PermissionWrapper { PermissionWrapper(pmp_config(index).permission) };
+    let napot_all_ones = PMP_NAPOT_ALL_ONES.load(Ordering::Relaxed);
     info!("PMP Configuration");
 
     info!(
@@ -472,13 +524,29 @@ pub fn log_pmp_cfg() {
     );
 
     let log_entry = |index, address: usize| {
-        info!(
-            "{:<5} {:<10} {:<15} 0x{:016x}",
-            index,
-            get_pmp_range(index),
-            get_pmp_permission(index),
-            (address as u64) << 2,
-        );
+        let entry = pmp_config(index);
+        match entry.range {
+            PmpRange::Napot => {
+                let (start, end) = pmp::decode_napot_range(address, napot_all_ones);
+                info!(
+                    "{:<5} {:<10} {:<15} 0x{:016x}..=0x{:016x}",
+                    index,
+                    RangeWrapper(entry.range),
+                    PermissionWrapper(entry.permission),
+                    start,
+                    end,
+                );
+            }
+            _ => {
+                info!(
+                    "{:<5} {:<10} {:<15} 0x{:016x}",
+                    index,
+                    RangeWrapper(entry.range),
+                    PermissionWrapper(entry.permission),
+                    (address as u64) << 2,
+                );
+            }
+        }
     };
     seq_macro::seq!(N in 0..8 {
         log_entry(N, PmpAddress::<N>::read());

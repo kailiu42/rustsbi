@@ -63,7 +63,7 @@ All notable changes to this project will be documented in this file. See [conven
 - Add SpacemiT K1 SoC platform support for RustSBI Prototyper, including OrangePi RV2 board configuration.
 
 ### Modified
-- Extract standard PMP planning into `rustsbi-firmware-runtime` (`memory::pmp`), validate slot limits during `init_pmp`, omit the empty `[0..0)` TOR span on zero-link-base builds, and drop the redundant trailing RAM TOR span so all standard layouts fit within eight entries.
+- Compact standard PMP layouts to fit within eight entries, unify the trailing catch-all on `NAPOT(usize::MAX)` (allowing RV32 platforms without an alias to cover 34-bit physical space), program `pmpaddr` before `pmpcfg`, clear trailing slots, support validated M-mode-only MMIO deny regions with fault-recovered translation synchronization, and decode NAPOT ranges in `log_pmp_cfg`.
 - Use XLEN-sized sentinel values in trap register tests.
 - Keep per-hart Sstc detection in Runtime's timer service.
 - Save integer return context and original trap metadata before Rust dispatch.

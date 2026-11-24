@@ -5,6 +5,8 @@
 //! <https://docs.riscv.org/reference/isa/priv/supervisor.html#_supervisor_memory_management_fence_instruction>.
 //! WFI is defined in <https://docs.riscv.org/reference/isa/priv/machine.html>.
 
+use crate::{Error, Result, boot, recovery};
+
 /// Orders all memory and device accesses around the instruction.
 #[inline]
 pub fn fence() {
@@ -114,4 +116,30 @@ pub fn sfence_vma(asid: usize, address: usize) {
         let _ = (asid, address);
         unimplemented!("RISC-V architecture required")
     }
+}
+
+/// Synchronizes all supervisor address translations, recovering illegal instructions.
+///
+/// Returns [`Error::NotReady`] if Runtime trap recovery is not active, or
+/// [`Error::IllegalInstruction`] on Bare-only S-mode harts that trap on
+/// `sfence.vma`.
+#[inline]
+pub fn try_sfence_vma_all() -> Result<()> {
+    if !boot::traps_ready() {
+        return Err(Error::NotReady);
+    }
+    recovery::guarded_fence!("sfence.vma")
+}
+
+/// Synchronizes all guest two-stage translations, recovering illegal instructions.
+///
+/// Returns [`Error::NotReady`] if Runtime trap recovery is not active, or
+/// [`Error::IllegalInstruction`] if `hfence.gvma` traps as illegal on this hart.
+#[inline]
+pub fn try_hfence_gvma_all() -> Result<()> {
+    if !boot::traps_ready() {
+        return Err(Error::NotReady);
+    }
+    // Encode `hfence.gvma zero, zero` so targets built without `+h` still assemble.
+    recovery::guarded_fence!(".insn r 0x73, 0, 0x31, x0, x0, x0")
 }

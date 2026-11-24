@@ -91,7 +91,7 @@ pub(super) fn init(platform_description: PlatformDescription, board: &dyn Board)
         .prepare_next_stage(firmware_reservation, &hidden_node_paths)?
         .as_usize();
 
-    firmware::init_pmp(firmware_ram_range, noncacheable_alias_offset, irq_mmio)?;
+    firmware::init_pmp(firmware_ram_range, noncacheable_alias_offset, irq_mmio, &[])?;
     sbi::init(
         supervisor_memory,
         vendor,
