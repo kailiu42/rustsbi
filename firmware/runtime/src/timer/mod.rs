@@ -1,7 +1,10 @@
 //! Supervisor timer comparison registers, platform machine timers, and time reads.
 
+mod routing;
 mod sstc;
 mod tick;
+
+pub use routing::{TimerGroupPlan, plan_timer_group};
 
 use crate::{
     Error, Result,
