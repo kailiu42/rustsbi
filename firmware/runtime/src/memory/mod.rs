@@ -10,6 +10,7 @@ mod address;
 mod handoff;
 mod image;
 mod mmio;
+pub mod pmp;
 mod region;
 mod registry;
 mod supervisor;

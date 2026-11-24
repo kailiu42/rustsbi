@@ -18,7 +18,7 @@ use core::{arch::asm, fmt};
 use runtime::{
     DeviceTreeHandoff, Error, PlatformDescription, Result,
     boot::NextStage,
-    memory::{PhysAddr, PhysAddrRange, RegRange, locate_firmware_image},
+    memory::{PhysAddr, PhysAddrRange, RegRange, locate_firmware_image, pmp},
 };
 use spin::Once;
 
@@ -34,24 +34,90 @@ pub(crate) struct IrqMmio {
     pub(crate) imsic_end: usize,
 }
 
-struct PmpLayout {
-    firmware_ram: PhysAddrRange,
-    noncacheable_alias_offset: Option<u64>,
-    irq_mmio: Option<IrqMmio>,
+struct FirmwareBounds {
+    start: usize,
+    rodata_start: usize,
+    rodata_end: usize,
+    end: usize,
 }
 
-static PMP: Once<PmpLayout> = Once::new();
+enum PmpConfig {
+    ImsicQemu {
+        firmware_ram: PhysAddrRange,
+        bounds: FirmwareBounds,
+        irq_mmio: IrqMmio,
+    },
+    Standard(pmp::StandardPmpPlan),
+}
+
+static PMP: Once<PmpConfig> = Once::new();
 
 pub(crate) fn init_pmp(
     firmware_ram: PhysAddrRange,
     noncacheable_alias_offset: Option<u64>,
     irq_mmio: Option<IrqMmio>,
-) {
-    PMP.call_once(|| PmpLayout {
-        firmware_ram,
-        noncacheable_alias_offset,
-        irq_mmio,
-    });
+) -> Result<()> {
+    let bounds = firmware_section_bounds(&firmware_ram)?;
+    let config = match irq_mmio {
+        Some(irq_mmio) => PmpConfig::ImsicQemu {
+            firmware_ram,
+            bounds,
+            irq_mmio,
+        },
+        None => {
+            let ram = firmware_ram.start().as_usize()..firmware_ram.end().as_usize();
+            let plan = pmp::plan_standard_pmp(
+                &ram,
+                bounds.start,
+                bounds.rodata_start,
+                bounds.rodata_end,
+                bounds.end,
+                noncacheable_alias_offset,
+            )?;
+            PmpConfig::Standard(plan)
+        }
+    };
+    PMP.call_once(|| config);
+    Ok(())
+}
+
+fn firmware_section_bounds(firmware_ram: &PhysAddrRange) -> Result<FirmwareBounds> {
+    let firmware_start_address: usize;
+    let firmware_rodata_start_address: usize;
+    let firmware_rodata_end_address: usize;
+    // SAFETY: `sbi_start`, `sbi_rodata_start`, and `sbi_rodata_end` are
+    // linker-defined symbols within the relocated firmware image.
+    unsafe {
+        asm!("la {}, sbi_start", out(reg) firmware_start_address, options(nomem));
+        asm!(
+            "la {}, sbi_rodata_start",
+            out(reg) firmware_rodata_start_address,
+            options(nomem)
+        );
+        asm!(
+            "la {}, sbi_rodata_end",
+            out(reg) firmware_rodata_end_address,
+            options(nomem)
+        );
+    }
+    let firmware_end_address = locate_firmware_image()?.end().as_usize();
+    let addresses = [
+        firmware_ram.start().as_usize(),
+        firmware_ram.end().as_usize(),
+        firmware_start_address,
+        firmware_rodata_start_address,
+        firmware_rodata_end_address,
+        firmware_end_address,
+    ];
+    if addresses.iter().any(|address| address & 0x3 != 0) {
+        return Err(Error::InvalidArgs);
+    }
+    Ok(FirmwareBounds {
+        start: firmware_start_address,
+        rodata_start: firmware_rodata_start_address,
+        rodata_end: firmware_rodata_end_address,
+        end: firmware_end_address,
+    })
 }
 
 /// Boot information decoded from the previous-stage register envelope (`a1`/`a2`).
@@ -250,13 +316,20 @@ unsafe fn set_pmp_config(index: usize, range: PmpRange, permission: PmpPermissio
     }
 }
 
+fn read_pmp_address(index: usize) -> usize {
+    seq_macro::seq!(N in 0..8 {
+        match index {
+            #( N => PmpAddress::<N>::read(), )*
+            _ => unreachable!("standard PMP plan uses only the first eight PMP entries"),
+        }
+    })
+}
+
 /// Installs PMP entries isolating firmware memory from S-mode.
 pub fn set_pmp() {
     let pmp = PMP
         .get()
         .expect("BUG: PMP layout used before initialization");
-    let range = pmp.firmware_ram;
-    let firmware_ram = range.start().as_usize()..range.end().as_usize();
     // FIXME: These PMP updates do not synchronize address-translation caches
     // as required when page-based virtual memory is implemented.
     // See RISC-V Privileged Architecture, Section 3.7.2:
@@ -267,115 +340,70 @@ pub fn set_pmp() {
     // 3. Platform initialization selected a RAM bank containing the firmware.
     //    Section addresses come from the linker and are checked for alignment.
     unsafe {
-        // [0..firmware_ram.start] RWX
-        // [firmware_ram.start..firmware_start] RWX
-        // [firmware_start..firmware_rodata_start] R
-        // [firmware_rodata_start..firmware_rodata_end] NONE
-        // [firmware_rodata_end..firmware_end] RW
-        // [firmware_end..firmware_ram.end] RWX
-        // [firmware_ram.end..INF] RWX
-        let firmware_start_address: usize;
-        let firmware_rodata_start_address: usize;
-        let firmware_rodata_end_address: usize;
-        asm!("la {}, sbi_start", out(reg) firmware_start_address, options(nomem));
-        let firmware_end_address = locate_firmware_image()
-            .expect("firmware bounds are available after topology initialization")
-            .end()
-            .as_usize();
-        asm!(
-            "la {}, sbi_rodata_start",
-            out(reg) firmware_rodata_start_address,
-            options(nomem)
-        );
-        asm!(
-            "la {}, sbi_rodata_end",
-            out(reg) firmware_rodata_end_address,
-            options(nomem)
-        );
+        match pmp {
+            PmpConfig::ImsicQemu {
+                firmware_ram,
+                bounds,
+                irq_mmio,
+            } => {
+                const QEMU_VIRT_CLINT_SIZE: usize = 0x1_0000;
+                let firmware_ram = firmware_ram.start().as_usize()..firmware_ram.end().as_usize();
+                let clint_start = irq_mmio.clint_start;
+                let clint_end = clint_start + QEMU_VIRT_CLINT_SIZE;
+                let aplic_start = irq_mmio.aplic.start().as_usize();
+                let aplic_end = irq_mmio.aplic.end().as_usize();
+                let machine_imsic_start = irq_mmio.imsic_start;
+                let machine_imsic_end = irq_mmio.imsic_end;
 
-        assert_eq!(firmware_ram.start & 0x3, 0);
-        assert_eq!(firmware_ram.end & 0x3, 0);
-        assert_eq!(firmware_start_address & 0x3, 0);
-        assert_eq!(firmware_end_address & 0x3, 0);
-        assert_eq!(firmware_rodata_start_address & 0x3, 0);
-        assert_eq!(firmware_rodata_end_address & 0x3, 0);
-
-        // Keep machine-level interrupt controllers inaccessible to S-mode
-        // only when the IMSIC device retained them for firmware use.
-        if let Some(irq_mmio) = &pmp.irq_mmio {
-            const QEMU_VIRT_CLINT_SIZE: usize = 0x1_0000;
-            let clint_start = irq_mmio.clint_start;
-            let clint_end = clint_start + QEMU_VIRT_CLINT_SIZE;
-            let aplic_start = irq_mmio.aplic.start().as_usize();
-            let aplic_end = irq_mmio.aplic.end().as_usize();
-            let machine_imsic_start = irq_mmio.imsic_start;
-            let machine_imsic_end = irq_mmio.imsic_end;
-
-            set_pmp_config(0, PmpRange::Off, PmpPermission::None, false);
-            PmpAddress::<0>::write(0);
-            set_pmp_config(1, PmpRange::Tor, PmpPermission::Rwx, false);
-            PmpAddress::<1>::write(clint_start >> 2);
-            set_pmp_config(2, PmpRange::Tor, PmpPermission::None, false);
-            PmpAddress::<2>::write(clint_end >> 2);
-            set_pmp_config(3, PmpRange::Tor, PmpPermission::Rwx, false);
-            PmpAddress::<3>::write(aplic_start >> 2);
-            set_pmp_config(4, PmpRange::Tor, PmpPermission::None, false);
-            PmpAddress::<4>::write(aplic_end >> 2);
-            set_pmp_config(5, PmpRange::Tor, PmpPermission::Rwx, false);
-            PmpAddress::<5>::write(machine_imsic_start >> 2);
-            set_pmp_config(6, PmpRange::Tor, PmpPermission::None, false);
-            PmpAddress::<6>::write(machine_imsic_end >> 2);
-            set_pmp_config(7, PmpRange::Tor, PmpPermission::Rwx, false);
-            PmpAddress::<7>::write(firmware_ram.start >> 2);
-            set_pmp_config(8, PmpRange::Tor, PmpPermission::Rwx, false);
-            PmpAddress::<8>::write(firmware_start_address >> 2);
-            set_pmp_config(9, PmpRange::Tor, PmpPermission::R, false);
-            PmpAddress::<9>::write(firmware_rodata_start_address >> 2);
-            set_pmp_config(10, PmpRange::Tor, PmpPermission::None, false);
-            PmpAddress::<10>::write(firmware_rodata_end_address >> 2);
-            set_pmp_config(11, PmpRange::Tor, PmpPermission::Rw, false);
-            PmpAddress::<11>::write(firmware_end_address >> 2);
-            set_pmp_config(12, PmpRange::Tor, PmpPermission::Rwx, false);
-            PmpAddress::<12>::write(firmware_ram.end >> 2);
-            set_pmp_config(13, PmpRange::Tor, PmpPermission::Rwx, false);
-            PmpAddress::<13>::write(usize::MAX >> 2);
-            return;
-        }
-
-        set_pmp_config(0, PmpRange::Off, PmpPermission::None, false);
-        PmpAddress::<0>::write(0);
-        set_pmp_config(1, PmpRange::Tor, PmpPermission::Rwx, false);
-        PmpAddress::<1>::write(firmware_ram.start >> 2);
-        set_pmp_config(2, PmpRange::Tor, PmpPermission::Rwx, false);
-        PmpAddress::<2>::write(firmware_start_address >> 2);
-        set_pmp_config(3, PmpRange::Tor, PmpPermission::R, false);
-        PmpAddress::<3>::write(firmware_rodata_start_address >> 2);
-        set_pmp_config(4, PmpRange::Tor, PmpPermission::None, false);
-        PmpAddress::<4>::write(firmware_rodata_end_address >> 2);
-        set_pmp_config(5, PmpRange::Tor, PmpPermission::Rw, false); // FIXME: should be `R`; `RW` temporarily allows S-mode DTB modification.
-        PmpAddress::<5>::write(firmware_end_address >> 2);
-        set_pmp_config(6, PmpRange::Tor, PmpPermission::Rwx, false);
-        PmpAddress::<6>::write(firmware_ram.end >> 2);
-        if let Some(alias) = pmp.noncacheable_alias_offset {
-            assert!(alias.is_power_of_two() && alias >= firmware_ram.end as u64);
-            let start = (firmware_start_address as u64)
-                .checked_add(alias)
-                .expect("BUG: V821 firmware alias start overflowed");
-            let end = (firmware_end_address as u64)
-                .checked_add(alias)
-                .expect("BUG: V821 firmware alias end overflowed");
-            assert!(end >> 2 <= usize::MAX as u64);
-            // Deny the firmware alias before permitting the wider physical address space.
-            set_pmp_config(7, PmpRange::Off, PmpPermission::None, false);
-            PmpAddress::<7>::write((start >> 2) as usize);
-            set_pmp_config(8, PmpRange::Tor, PmpPermission::None, false);
-            PmpAddress::<8>::write((end >> 2) as usize);
-            assert_eq!(PmpAddress::<8>::read(), (end >> 2) as usize);
-            set_pmp_config(9, PmpRange::Napot, PmpPermission::Rwx, false);
-            PmpAddress::<9>::write(usize::MAX);
-        } else {
-            set_pmp_config(7, PmpRange::Tor, PmpPermission::Rwx, false);
-            PmpAddress::<7>::write(usize::MAX >> 2);
+                set_pmp_config(0, PmpRange::Off, PmpPermission::None, false);
+                PmpAddress::<0>::write(0);
+                set_pmp_config(1, PmpRange::Tor, PmpPermission::Rwx, false);
+                PmpAddress::<1>::write(clint_start >> 2);
+                set_pmp_config(2, PmpRange::Tor, PmpPermission::None, false);
+                PmpAddress::<2>::write(clint_end >> 2);
+                set_pmp_config(3, PmpRange::Tor, PmpPermission::Rwx, false);
+                PmpAddress::<3>::write(aplic_start >> 2);
+                set_pmp_config(4, PmpRange::Tor, PmpPermission::None, false);
+                PmpAddress::<4>::write(aplic_end >> 2);
+                set_pmp_config(5, PmpRange::Tor, PmpPermission::Rwx, false);
+                PmpAddress::<5>::write(machine_imsic_start >> 2);
+                set_pmp_config(6, PmpRange::Tor, PmpPermission::None, false);
+                PmpAddress::<6>::write(machine_imsic_end >> 2);
+                set_pmp_config(7, PmpRange::Tor, PmpPermission::Rwx, false);
+                PmpAddress::<7>::write(firmware_ram.start >> 2);
+                set_pmp_config(8, PmpRange::Tor, PmpPermission::Rwx, false);
+                PmpAddress::<8>::write(bounds.start >> 2);
+                set_pmp_config(9, PmpRange::Tor, PmpPermission::R, false);
+                PmpAddress::<9>::write(bounds.rodata_start >> 2);
+                set_pmp_config(10, PmpRange::Tor, PmpPermission::None, false);
+                PmpAddress::<10>::write(bounds.rodata_end >> 2);
+                set_pmp_config(11, PmpRange::Tor, PmpPermission::Rw, false);
+                PmpAddress::<11>::write(bounds.end >> 2);
+                set_pmp_config(12, PmpRange::Tor, PmpPermission::Rwx, false);
+                PmpAddress::<12>::write(firmware_ram.end >> 2);
+                set_pmp_config(13, PmpRange::Tor, PmpPermission::Rwx, false);
+                PmpAddress::<13>::write(usize::MAX >> 2);
+            }
+            PmpConfig::Standard(plan) => {
+                // [0..firmware_start] RWX (omitted when firmware_start == 0)
+                // [firmware_start..firmware_rodata_start] R
+                // [firmware_rodata_start..firmware_rodata_end] NONE
+                // [firmware_rodata_end..firmware_end] RW
+                // [alias_start..alias_end] NONE (when noncacheable_alias_offset is Some)
+                // [0..INF] catch-all RWX (priority goes to earlier entries)
+                for (index, entry) in plan.entries().iter().enumerate() {
+                    set_pmp_config(index, entry.range, entry.permission, false);
+                    seq_macro::seq!(N in 0..8 {
+                        match index {
+                            #( N => PmpAddress::<N>::write(entry.address), )*
+                            _ => unreachable!("standard PMP plan uses only the first eight PMP entries"),
+                        }
+                    });
+                }
+                if let Some((index, expected)) = plan.alias_end_check() {
+                    assert_eq!(read_pmp_address(index), expected);
+                }
+            }
         }
     }
 }
@@ -455,16 +483,6 @@ pub fn log_pmp_cfg() {
     seq_macro::seq!(N in 0..8 {
         log_entry(N, PmpAddress::<N>::read());
     });
-    if PMP
-        .get()
-        .expect("BUG: PMP layout used before initialization")
-        .noncacheable_alias_offset
-        .is_some()
-    {
-        seq_macro::seq!(N in 8..10 {
-            log_entry(N, PmpAddress::<N>::read());
-        });
-    }
 }
 
 #[cfg(all(feature = "fdt", not(feature = "payload")))]
