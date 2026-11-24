@@ -240,6 +240,7 @@ pub fn configure_hart_environment(hart: HartId) -> Result<()> {
         // SAFETY: Startup owns this hart's counter initialization. The PMU
         // does not coordinate cycle-counter control shared with other harts.
         unsafe { machine::CounterInhibit::write(InhibitedCounters::programmable()) };
+        pmu::reset_overflow_state();
     }
     timer::init_hart()?;
     if hart_priv_version >= PrivilegedVersion::Version1_12 {

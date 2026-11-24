@@ -4,6 +4,8 @@
 //!
 //! - Specification: [RISC-V SBI PMU extension](https://docs.riscv.org/reference/sbi/v3.0/ext-pmu.html) —
 //!   counter discovery, event configuration, and shared-memory operations.
+//! - Vendor overflow control: [OpenSBI T-Head C9xx PMU](https://github.com/riscv-software-src/opensbi/blob/35511bc6ee1c9c17b6a89b44c52e2044bb51b979/platform/generic/thead/thead_c9xx_pmu.c) —
+//!   `mcounterof`, `mcounterwen`, and `mcounterinten` counter enable/disable sequence.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -11,6 +13,7 @@ use csr::{
     machine,
     user::Cycle,
     values::counter::{HardwareCounter, InhibitedCounters},
+    vendor::thead::machine::{CounterInterruptEnable, CounterOverflow, CounterWriteEnable},
 };
 use runtime::{
     FdtNode, Result,
@@ -73,8 +76,39 @@ pub(crate) fn reset_current() {
         // SAFETY: This hart owns its PMU state while resuming. The PMU does not
         // coordinate cycle-counter control shared with other harts.
         unsafe { machine::CounterInhibit::write(InhibitedCounters::programmable()) };
+        reset_overflow_state();
     }
     *state(hart).lock() = PmuState::new(mhpm_mask);
+}
+
+/// Clears hardware overflow state on platforms with custom overflow control.
+pub(crate) fn reset_overflow_state() {
+    if matches!(
+        super::pmu().and_then(|pmu| pmu.overflow_control),
+        Some(OverflowControl::THeadC9xx)
+    ) {
+        // SAFETY: `OverflowControl::THeadC9xx` is enabled only on T-Head C9xx
+        // platforms that implement `mcounterinten` and `mcounterof`, and this
+        // resets the current hart's own counter interrupt and overflow bits.
+        unsafe {
+            CounterInterruptEnable::clear_all();
+            CounterOverflow::clear_all();
+        }
+    }
+}
+
+fn clear_thead_overflow_interrupt(
+    counter: HardwareCounter,
+    overflow_control: Option<OverflowControl>,
+) {
+    if matches!(overflow_control, Some(OverflowControl::THeadC9xx)) {
+        // SAFETY: `OverflowControl::THeadC9xx` is enabled only on T-Head C9xx
+        // platforms that implement `mcounterinten`, and `counter` belongs to
+        // this hart.
+        unsafe {
+            CounterInterruptEnable::disable_counter(counter);
+        }
+    }
 }
 
 /// PMU state for hardware and firmware performance counters.
@@ -236,11 +270,27 @@ impl PmuState {
     }
 }
 
+/// Vendor-specific counter overflow control enabled for the active platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverflowControl {
+    /// T-Head C9xx custom counter overflow, write-enable, and interrupt CSRs.
+    THeadC9xx,
+}
+
 #[derive(Default)]
 pub struct SbiPmu {
     event_to_mhpmevent: Option<BTreeMap<u32, u64>>,
     event_to_mhpmcounter: Option<Vec<EventToCounterMap>>,
     raw_event_to_mhpmcounter: Option<Vec<RawEventToCounterMap>>,
+    overflow_control: Option<OverflowControl>,
+}
+
+impl SbiPmu {
+    /// Enables T-Head C9xx custom PMU overflow interrupt control on start/stop.
+    pub(crate) fn with_thead_c9xx_overflow(mut self) -> Self {
+        self.overflow_control = Some(OverflowControl::THeadC9xx);
+        self
+    }
 }
 
 /// An adapter that records Runtime trap events in firmware PMU counters.
@@ -378,7 +428,13 @@ impl Pmu for SbiPmu {
             pmu_state.active_event[counter_idx] = event_idx;
         }
 
-        match configure_counter(&mut pmu_state, counter_idx, event, flags) {
+        match configure_counter(
+            &mut pmu_state,
+            counter_idx,
+            event,
+            flags,
+            self.overflow_control,
+        ) {
             Ok(_) => SbiRet::success(counter_idx),
             Err(e) => e,
         }
@@ -424,9 +480,12 @@ impl Pmu for SbiPmu {
                 pmu_state.start_fw_counter(counter_idx, initial_value, is_update_value)
             } else {
                 match pmu_state.hw_counter_offset(counter_idx) {
-                    Some(mhpm_offset) => {
-                        start_hardware_counter(mhpm_offset, initial_value, is_update_value)
-                    }
+                    Some(mhpm_offset) => start_hardware_counter(
+                        mhpm_offset,
+                        initial_value,
+                        is_update_value,
+                        self.overflow_control,
+                    ),
                     None => Err(StartCounterErr::OffsetInvalid),
                 }
             };
@@ -493,7 +552,7 @@ impl Pmu for SbiPmu {
                 if is_reset {
                     pmu_state.active_event[counter_idx] = PMU_EVENT_IDX_INVALID;
                 }
-                stop_hardware_counter(mhpm_offset, is_reset)
+                stop_hardware_counter(mhpm_offset, is_reset, self.overflow_control)
             };
             match stop_result {
                 Ok(_) => result = SbiRet::success(0),
@@ -672,12 +731,17 @@ impl SbiPmu {
         event_idx: usize,
         event_data: u64,
     ) -> Result<(), SbiRet> {
+        let Some(counter) = HardwareCounter::from_index(mhpm_offset) else {
+            return Err(SbiRet::not_supported());
+        };
+
         // Fixed counters already count their assigned events and have no event selector.
         if (mhpm_offset == 0 && event_idx == 1) || (mhpm_offset == 2 && event_idx == 2) {
+            clear_thead_overflow_interrupt(counter, self.overflow_control);
             return Ok(());
         }
         // Only programmable counters have configurable event selectors.
-        if mhpm_offset == 1 || mhpm_offset > 31 {
+        if !matches!(counter, HardwareCounter::Hpm(_)) {
             return Err(SbiRet::not_supported());
         }
 
@@ -698,6 +762,7 @@ impl SbiPmu {
         };
 
         write_mhpmevent(mhpm_offset, mhpmevent_val);
+        clear_thead_overflow_interrupt(counter, self.overflow_control);
         Ok(())
     }
 
@@ -751,6 +816,7 @@ fn configure_counter(
     counter_idx: usize,
     event: EventIdx,
     flags: flags::ConfigFlags,
+    overflow_control: Option<OverflowControl>,
 ) -> Result<(), SbiRet> {
     let auto_start = flags.contains(flags::ConfigFlags::AUTO_START);
     let clear_value = flags.contains(flags::ConfigFlags::CLEAR_VALUE);
@@ -773,7 +839,7 @@ fn configure_counter(
         if clear_value {
             write_mhpmcounter(mhpm_offset, 0);
         }
-        if auto_start && start_hardware_counter(mhpm_offset, 0, false).is_err() {
+        if auto_start && start_hardware_counter(mhpm_offset, 0, false, overflow_control).is_err() {
             return Err(SbiRet::not_supported());
         }
     }
@@ -851,6 +917,7 @@ fn start_hardware_counter(
     mhpm_offset: u16,
     new_value: u64,
     is_update_value: bool,
+    overflow_control: Option<OverflowControl>,
 ) -> Result<(), StartCounterErr> {
     let Some(counter) = HardwareCounter::from_index(mhpm_offset) else {
         return Err(StartCounterErr::OffsetInvalid);
@@ -873,6 +940,17 @@ fn start_hardware_counter(
         write_mhpmcounter(mhpm_offset, new_value);
     }
 
+    if matches!(overflow_control, Some(OverflowControl::THeadC9xx)) {
+        // SAFETY: `OverflowControl::THeadC9xx` is enabled only on T-Head C9xx
+        // platforms that implement these custom CSRs, and `counter` is owned
+        // by this hart under `PMU_STATES` synchronization.
+        unsafe {
+            CounterOverflow::clear_counter(counter);
+            CounterWriteEnable::set_counter(counter);
+            CounterInterruptEnable::enable_counter(counter);
+        }
+    }
+
     set_counter_inhibited(counter, false);
     Ok(())
 }
@@ -884,7 +962,11 @@ enum StopCounterErr {
 }
 
 /// Stops a hardware performance counter specified by the offset.
-fn stop_hardware_counter(mhpm_offset: u16, is_reset: bool) -> Result<(), StopCounterErr> {
+fn stop_hardware_counter(
+    mhpm_offset: u16,
+    is_reset: bool,
+    overflow_control: Option<OverflowControl>,
+) -> Result<(), StopCounterErr> {
     let Some(counter) = HardwareCounter::from_index(mhpm_offset) else {
         return Err(StopCounterErr::OffsetInvalid);
     };
@@ -898,11 +980,17 @@ fn stop_hardware_counter(mhpm_offset: u16, is_reset: bool) -> Result<(), StopCou
         return Ok(());
     }
 
-    if machine::CounterInhibit::read().contains(counter) {
+    let already_stopped = machine::CounterInhibit::read().contains(counter);
+    if already_stopped {
+        if is_reset {
+            clear_thead_overflow_interrupt(counter, overflow_control);
+        }
         return Err(StopCounterErr::AlreadyStop);
     }
 
     set_counter_inhibited(counter, true);
+    clear_thead_overflow_interrupt(counter, overflow_control);
+
     Ok(())
 }
 

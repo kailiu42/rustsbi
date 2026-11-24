@@ -68,6 +68,20 @@ trait Board {
     }
 }
 
+impl Board for SophgoSg2042Soc {
+    fn init(
+        &self,
+        _platform: &PlatformView<'_>,
+        _memory: &mut MemoryRegistry,
+        _supervisor_memory: &'static SupervisorMemory,
+        pmu: &mut Option<SbiPmu>,
+    ) -> Result<Option<Vendor>> {
+        let configured = pmu.take().unwrap_or_default().with_thead_c9xx_overflow();
+        *pmu = Some(configured);
+        Ok(None)
+    }
+}
+
 struct Generic;
 
 impl Board for Generic {}
@@ -81,6 +95,9 @@ pub fn init_platform(description: PlatformDescription) -> Result<usize> {
         return boot::init(description, &board);
     }
     if let Some(board) = description.inspect(|view| view.soc::<AllwinnerV861Soc>())? {
+        return boot::init(description, &board);
+    }
+    if let Some(board) = description.inspect(|view| view.soc::<SophgoSg2042Soc>())? {
         return boot::init(description, &board);
     }
     boot::init(description, &Generic)
