@@ -1,10 +1,11 @@
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use csr::machine::TargetPrivilege as MPP;
 use runtime::{
     Error, FdtNode, Result, boot,
     hart::{self, HartId, PerHart, Xlen},
     timer,
 };
-use spin::{Mutex, Once};
+use spin::Once;
 
 use super::pmu;
 use csr::{
@@ -12,60 +13,103 @@ use csr::{
     values::counter::InhibitedCounters,
 };
 
+const _: () = assert!(Extension::COUNT <= u32::BITS as usize);
+
+const fn encode_privileged_version(version: PrivilegedVersion) -> u8 {
+    match version {
+        PrivilegedVersion::Unknown => 0,
+        PrivilegedVersion::Version1_10 => 1,
+        PrivilegedVersion::Version1_11 => 2,
+        PrivilegedVersion::Version1_12 => 3,
+    }
+}
+
+const fn decode_privileged_version(bits: u8) -> PrivilegedVersion {
+    match bits {
+        1 => PrivilegedVersion::Version1_10,
+        2 => PrivilegedVersion::Version1_11,
+        3 => PrivilegedVersion::Version1_12,
+        _ => PrivilegedVersion::Unknown,
+    }
+}
+
+const fn encode_supervisor_xlen(xlen: Option<Xlen>) -> u8 {
+    match xlen {
+        None => 0,
+        Some(Xlen::X32) => 1,
+        Some(Xlen::X64) => 2,
+        Some(Xlen::X128) => 3,
+    }
+}
+
+const fn decode_supervisor_xlen(bits: u8) -> Option<Xlen> {
+    match bits {
+        1 => Some(Xlen::X32),
+        2 => Some(Xlen::X64),
+        3 => Some(Xlen::X128),
+        _ => None,
+    }
+}
+
 /// SBI-related features and privilege state for one hart.
 #[derive(Default)]
 pub struct HartFeatures {
-    extensions: [bool; Extension::COUNT],
-    privileged_version: PrivilegedVersion,
-    supervisor_xlen: Option<Xlen>,
-    mhpm_mask: u32,
-    mhpm_bits: u32,
-    privilege_checked: bool,
+    extensions: AtomicU32,
+    privileged_version: AtomicU8,
+    supervisor_xlen: AtomicU8,
+    mhpm_mask: AtomicU32,
+    privilege_checked: AtomicBool,
 }
 
 impl HartFeatures {
-    pub const fn privileged_version(&self) -> PrivilegedVersion {
-        self.privileged_version
+    pub fn privileged_version(&self) -> PrivilegedVersion {
+        decode_privileged_version(self.privileged_version.load(Ordering::Acquire))
     }
 
-    pub const fn mhpm_mask(&self) -> u32 {
-        self.mhpm_mask
+    pub fn mhpm_mask(&self) -> u32 {
+        self.mhpm_mask.load(Ordering::Acquire)
     }
 }
 
 /// Per-hart feature records, published before platform discovery.
-static FEATURES: Once<PerHart<Mutex<HartFeatures>>> = Once::new();
+static FEATURES: Once<PerHart<HartFeatures>> = Once::new();
 
 /// Creates one feature record per enabled hart on the boot hart.
 ///
 /// The caller must run this after Runtime publishes the hart topology
 /// and before platform discovery seeds secondary harts' features.
 pub(crate) fn init() -> Result<()> {
-    FEATURES.try_call_once(|| PerHart::new(|_| Mutex::new(HartFeatures::default())))?;
+    FEATURES.try_call_once(|| PerHart::new(|_| HartFeatures::default()))?;
     Ok(())
 }
 
-fn features(hart: HartId) -> &'static Mutex<HartFeatures> {
+#[inline]
+fn features(hart: HartId) -> &'static HartFeatures {
     FEATURES
         .get()
         .expect("BUG: hart feature state used before initialization")
         .get(hart)
 }
 
+#[inline]
 pub(crate) fn has_extension(hart: HartId, extension: Extension) -> bool {
-    features(hart).lock().extensions[extension.index()]
+    let mask = 1u32 << extension.index();
+    features(hart).extensions.load(Ordering::Acquire) & mask != 0
 }
 
+#[inline]
 pub(crate) fn privileged_version(hart: HartId) -> PrivilegedVersion {
-    features(hart).lock().privileged_version()
+    features(hart).privileged_version()
 }
 
+#[inline]
 pub(crate) fn supervisor_xlen(hart: HartId) -> Option<Xlen> {
-    features(hart).lock().supervisor_xlen
+    decode_supervisor_xlen(features(hart).supervisor_xlen.load(Ordering::Acquire))
 }
 
+#[inline]
 pub(crate) fn hart_privilege_checked(hart: HartId) -> bool {
-    features(hart).lock().privilege_checked
+    features(hart).privilege_checked.load(Ordering::Acquire)
 }
 
 pub(crate) fn enabled_harts() -> impl Iterator<Item = HartId> {
@@ -74,7 +118,7 @@ pub(crate) fn enabled_harts() -> impl Iterator<Item = HartId> {
 
 /// Returns one hart's privileged version and counter mask.
 pub(crate) fn counter_topology(hart: HartId) -> (PrivilegedVersion, u32) {
-    let features = features(hart).lock();
+    let features = features(hart);
     (features.privileged_version(), features.mhpm_mask())
 }
 
@@ -153,12 +197,21 @@ pub(crate) fn parse_extensions(cpu: FdtNode<'_, '_>) -> [bool; Extension::COUNT]
 
 /// Installs the extensions parsed from one enabled CPU node.
 pub(crate) fn install_extensions(hart: HartId, extensions: [bool; Extension::COUNT]) {
-    features(hart).lock().extensions = extensions;
+    let mut mask = 0u32;
+    for extension in Extension::iter() {
+        if extensions[extension.index()] {
+            mask |= 1u32 << extension.index();
+        }
+    }
+    features(hart).extensions.store(mask, Ordering::Release);
 }
 
 fn detect_privileged_version(hart: HartId) {
     let privileged_version = hart::detect_privileged_version();
-    features(hart).lock().privileged_version = privileged_version;
+    features(hart).privileged_version.store(
+        encode_privileged_version(privileged_version),
+        Ordering::Release,
+    );
 }
 
 fn detect_mhpm_counters(hart: HartId) {
@@ -169,25 +222,27 @@ fn detect_mhpm_counters(hart: HartId) {
     //    the probe to modify them before enabling SBI services.
     let mhpm_mask = unsafe { hart::detect_performance_counters() };
 
-    {
-        let mut features = features(hart).lock();
-        features.mhpm_mask = mhpm_mask;
-        // TODO: at present, the prototyper only supports 64-bit counters.
-        features.mhpm_bits = 64;
-    }
+    features(hart).mhpm_mask.store(mhpm_mask, Ordering::Release);
     // The PMU state snapshots the counter topology; rebuild it now that
     // the mask is known.
     pmu::init_current(hart, mhpm_mask);
 }
 
 fn detect_hypervisor(hart: HartId) {
-    let has_h = hart::has_hypervisor();
-    features(hart).lock().extensions[Extension::Hypervisor.index()] = has_h;
+    let bit = 1u32 << Extension::Hypervisor.index();
+    let extensions = &features(hart).extensions;
+    if hart::has_hypervisor() {
+        extensions.fetch_or(bit, Ordering::AcqRel);
+    } else {
+        extensions.fetch_and(!bit, Ordering::AcqRel);
+    }
 }
 
 fn detect_supervisor_xlen(hart: HartId) {
     let xlen = hart::supervisor_xlen();
-    features(hart).lock().supervisor_xlen = xlen;
+    features(hart)
+        .supervisor_xlen
+        .store(encode_supervisor_xlen(xlen), Ordering::Release);
 }
 
 /// Detects the current hart's hardware features after device-tree discovery.
@@ -209,13 +264,17 @@ pub fn check_next_stage_privilege(hart: HartId, next_mode: MPP) -> Result<()> {
             if !hart::supports_privilege(MPP::Supervisor) {
                 return Err(Error::NotSupported);
             }
-            features(hart).lock().privilege_checked = true;
+            features(hart)
+                .privilege_checked
+                .store(true, Ordering::Release);
         }
         MPP::User => {
             if !hart::supports_privilege(MPP::User) {
                 return Err(Error::NotSupported);
             }
-            features(hart).lock().privilege_checked = true;
+            features(hart)
+                .privilege_checked
+                .store(true, Ordering::Release);
         }
         _ => {}
     }
