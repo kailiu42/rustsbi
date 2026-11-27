@@ -23,7 +23,7 @@ use crate::cfg::{PAGE_SIZE, TLB_FLUSH_LIMIT};
 pub(super) mod queue;
 use super::{
     features::{self, Extension},
-    ipi::{active_target_harts, validate_hart_mask},
+    ipi::{active_target_harts, active_target_harts_after, validate_hart_mask},
     pmu::pmu_firmware_counter_increment,
 };
 
@@ -72,6 +72,8 @@ fn dispatch_validated_fence(
 ) -> SbiRet {
     let current = queue::rfence_cell(current_hart);
     let local = current.local();
+    debug_assert!(local.is_sync());
+    local.publish(op);
     let mut result = SbiRet::success(0);
 
     for target in targets {
@@ -82,9 +84,7 @@ fn dispatch_validated_fence(
 
         let remote = queue::rfence_cell(target).remote();
         local.add();
-        while !remote.try_push((op, current_hart)) {
-            rfence_single_handler_for(current_hart);
-        }
+        remote.post(current_hart);
 
         if ipi::get().is_some_and(|ipi| ipi.send(IpiEvent::Rfence, [target]).is_ok()) {
             continue;
@@ -100,7 +100,9 @@ fn dispatch_validated_fence(
 
     // Complete previously submitted operations even if a later send failed.
     while !local.is_sync() {
-        rfence_single_handler_for(current_hart);
+        if !rfence_drain_for(current_hart) {
+            core::hint::spin_loop();
+        }
     }
 
     result
@@ -135,7 +137,11 @@ fn remote_fence_process(
         return SbiRet::success(0);
     }
     pmu_firmware_counter_increment(sent_event);
-    dispatch_validated_fence(op, current_hart, active_target_harts(hart_mask))
+    dispatch_validated_fence(
+        op,
+        current_hart,
+        active_target_harts_after(hart_mask, current_hart),
+    )
 }
 
 fn validate_target_harts(
@@ -379,16 +385,53 @@ impl Fence for SbiRFence {
     }
 }
 
-/// Handles one fence operation queued for `hart`, returning whether one was dequeued.
+/// Drains all pending remote fence requests for `hart`, returning whether any were queued.
 #[inline]
-fn rfence_single_handler_for(hart: HartId) -> bool {
-    if let Some((op, source_hart)) = queue::rfence_cell(hart).local().get() {
-        rfence_local_handler(op);
-        queue::rfence_cell(source_hart).remote().sub();
-        true
-    } else {
-        false
+fn rfence_drain_for(hart: HartId) -> bool {
+    let local = queue::rfence_cell(hart).local();
+    if !local.has_pending() {
+        return false;
     }
+
+    let mut handled = false;
+    for word_idx in 0..local.word_count() {
+        let mut bits = local.take_word(word_idx);
+        if bits == 0 {
+            continue;
+        }
+        handled = true;
+
+        let base_index = word_idx * queue::BITS_PER_WORD;
+        let mut fence_i_mask: usize = 0;
+
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+
+            let source = queue::rfence_cell_by_index(base_index + bit).remote();
+            let op = source.load_request();
+            if op == LocalFence::Instruction {
+                fence_i_mask |= 1usize << bit;
+            } else {
+                rfence_local_handler(op);
+                source.sub();
+            }
+        }
+
+        if fence_i_mask != 0 {
+            let executed = fence::execute_local(LocalFence::Instruction).is_ok();
+            while fence_i_mask != 0 {
+                let bit = fence_i_mask.trailing_zeros() as usize;
+                fence_i_mask &= fence_i_mask - 1;
+                if executed {
+                    pmu_firmware_counter_increment(firmware_event::FENCE_I_RECEIVED);
+                }
+                queue::rfence_cell_by_index(base_index + bit).remote().sub();
+            }
+        }
+    }
+
+    handled
 }
 
 /// Executes a fence on this hart and records its received PMU event.
@@ -414,5 +457,5 @@ fn rfence_local_handler(op: LocalFence) {
 /// Processes all pending remote fence operations on the current hart.
 #[inline]
 fn rfence_handler(hart: HartId) {
-    while rfence_single_handler_for(hart) {}
+    while rfence_drain_for(hart) {}
 }
